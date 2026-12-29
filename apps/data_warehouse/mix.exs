@@ -9,8 +9,10 @@ defmodule DataWarehouse.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.11",
+      elixir: "~> 1.20",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
+      aliases: aliases(),
       deps: deps()
     ]
   end
@@ -23,14 +25,21 @@ defmodule DataWarehouse.MixProject do
     ]
   end
 
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
+
+  defp aliases do
+    [test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]]
+  end
+
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:binance, "~> 0.7.1"},
-      {:ecto_sql, "~> 3.5.4"},
-      {:postgrex, ">= 0.0.0"},
-      {:phoenix_pubsub, "~> 2.0"},
-      {:streamer, in_umbrella: true}
+      {:core, in_umbrella: true},
+      # Overrides poison (from core, by binance), which still asks for decimal 2.
+      {:decimal, "~> 3.2", override: true},
+      {:ecto_sql, "~> 3.15"},
+      {:postgrex, ">= 0.0.0"}
     ]
   end
 end

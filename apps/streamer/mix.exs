@@ -9,8 +9,10 @@ defmodule Streamer.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.11",
+      elixir: "~> 1.20",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
+      aliases: aliases(),
       deps: deps()
     ]
   end
@@ -18,25 +20,27 @@ defmodule Streamer.MixProject do
   # Run "mix help compile.app" to learn about applications.
   def application do
     [
-      extra_applications: [:logger, :websockex, :jason, :binance, :phoenix_pubsub],
+      extra_applications: [:logger],
       mod: {Streamer.Application, []}
     ]
+  end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
+
+  defp aliases do
+    [test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]]
   end
 
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:binance, "~> 0.7.1"},
       {:core, in_umbrella: true},
-      {:ecto_sql, "~> 3.5.4"},
-      {:ecto_enum, "~> 1.4"},
-      {:jason, "~> 1.2"},
-      {:phoenix_pubsub, "~> 2.0"},
+      # Overrides poison (from core, by binance), which still asks for decimal 2.
+      {:decimal, "~> 3.2", override: true},
+      {:ecto_sql, "~> 3.15"},
       {:postgrex, ">= 0.0.0"},
-      {:websockex, "~> 0.4.2"}
-      # {:dep_from_hexpm, "~> 0.3.0"},
-      # {:dep_from_git, git: "https://github.com/elixir-lang/my_dep.git", tag: "0.1.0"},
-      # {:sibling_app_in_umbrella, in_umbrella: true}
+      {:websockex, "~> 0.5.2"}
     ]
   end
 end

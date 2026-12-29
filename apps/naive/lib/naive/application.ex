@@ -1,6 +1,4 @@
 defmodule Naive.Application do
-  # See https://hexdocs.pm/elixir/Application.html
-  # for more information on OTP Applications
   @moduledoc false
 
   use Application
@@ -8,13 +6,10 @@ defmodule Naive.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      {Naive.Repo, []},
-      {Naive.Supervisor, []}
+      Naive.Repo,
+      Naive.DynamicSymbolSupervisor
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
-    opts = [strategy: :one_for_one, name: Naive.Application]
-    Supervisor.start_link(children, opts)
+    Supervisor.start_link(children, strategy: :one_for_one, name: Naive.Application)
   end
 end

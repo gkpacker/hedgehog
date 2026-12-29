@@ -1,273 +1,185 @@
 defmodule Naive.Leader do
   @moduledoc """
-  Stores active Traders and their latest known state to restart them if something goes wrong.
+  Starts the traders of a symbol and keeps the last state of each one, so that a trader
+  that crashes goes on with the orders it had.
+
+  It starts one trader. Each time a trader sees the price fall too much after its
+  purchase, the leader starts one more, up to the `chunks` in the settings.
   """
 
-  use GenServer
+  # When the leader finishes, `Naive.SymbolSupervisor` stops too.
+  use GenServer, restart: :transient, significant: true
 
-  alias Decimal, as: D
-  alias Naive.Repo
-  alias Naive.Schema.Settings
-  alias Naive.Trader
+  alias Naive.Schema.Settings, as: SettingsSchema
+  alias Naive.{Settings, SymbolSupervisor, Trader}
 
   require Logger
 
-  @binance_client Application.compile_env(:naive, :binance_client)
+  @retry_interval_ms 5_000
 
   defmodule State do
     @moduledoc false
 
-    defstruct symbol: nil,
-              settings: nil,
-              traders: []
-  end
-
-  defmodule TraderData do
-    @moduledoc "Tracks a Trader process"
-
-    defstruct pid: nil, ref: nil, state: nil
+    @enforce_keys [:symbol]
+    # `traders` maps the pid of each trader to its last state.
+    defstruct [:symbol, :settings, :filters, traders: %{}]
   end
 
   def start_link(symbol) do
-    GenServer.start_link(
-      __MODULE__,
-      symbol,
-      name: :"#{__MODULE__}-#{symbol}"
-    )
+    GenServer.start_link(__MODULE__, symbol, name: Core.Registry.name(__MODULE__, symbol))
   end
 
-  def init(symbol) do
-    {
-      :ok,
-      %State{symbol: symbol},
-      {:continue, :start_traders}
-    }
+  @doc "Keeps the new state of the trader that calls it."
+  @spec trader_updated(Trader.State.t()) :: :ok
+  def trader_updated(%Trader.State{symbol: symbol} = trader) do
+    call(symbol, {:trader_updated, trader})
   end
 
-  def notify(:trader_state_updated, trader_state) do
-    GenServer.call(
-      :"#{__MODULE__}-#{trader_state.symbol}",
-      {:update_trader_state, trader_state}
-    )
+  @doc "Asks for one more trader. The trader that calls it does not ask again."
+  @spec rebuy(Trader.State.t()) :: :ok
+  def rebuy(%Trader.State{symbol: symbol} = trader), do: call(symbol, {:rebuy, trader})
+
+  @doc "Uses these settings for every purchase from now on."
+  @spec update_settings(SettingsSchema.t()) :: :ok
+  def update_settings(%SettingsSchema{symbol: symbol} = settings) do
+    # Does not wait, because the leader may be waiting for the exchange.
+    GenServer.cast(Core.Registry.name(__MODULE__, symbol), {:update_settings, settings})
   end
 
-  def notify(:rebuy_triggered, trader_state) do
-    GenServer.call(
-      :"#{__MODULE__}-#{trader_state.symbol}",
-      {:rebuy_triggered, trader_state}
-    )
+  @impl true
+  def init(symbol), do: {:ok, %State{symbol: symbol}, {:continue, :start}}
+
+  @impl true
+  def handle_continue(:start, %State{} = state), do: start(state)
+
+  @impl true
+  def handle_call({:trader_updated, trader}, {pid, _tag}, %State{} = state) do
+    {:reply, :ok, put_trader(state, pid, trader)}
   end
 
-  def notify(:settings_updated, settings) do
-    GenServer.call(
-      :"#{__MODULE__}-#{settings.symbol}",
-      {:settings_updated, settings}
-    )
-  end
+  def handle_call({:rebuy, trader}, {pid, _tag}, %State{} = state) do
+    state = put_trader(state, pid, trader)
 
-  def handle_continue(:start_traders, %{symbol: symbol} = state) do
-    settings = fetch_symbol_settings(symbol)
-    trader_state = fresh_trader_state(symbol, settings)
-    traders = [start_new_trader(trader_state)]
-
-    {:noreply, %{state | settings: settings, traders: traders}}
-  end
-
-  def handle_call(
-        {:update_trader_state, new_trader_state},
-        {trader_pid, _},
-        %{traders: traders} = state
-      ) do
-    case Enum.find_index(traders, &(&1.pid == trader_pid)) do
-      nil ->
-        Logger.warn("Tried to update the state of trader that leader is not aware of")
-
+    cond do
+      shutting_down?(state) ->
+        Logger.info("No new trader for #{state.symbol}, because it is shutting down")
         {:reply, :ok, state}
 
-      index ->
-        old_trader_data = Enum.at(traders, index)
-        new_trader_data = %{old_trader_data | state: new_trader_state}
+      all_chunks_in_use?(state) ->
+        Logger.info("#{state.symbol} already has all its traders")
+        {:reply, :ok, state}
 
-        {:reply, :ok, %{state | traders: List.replace_at(traders, index, new_trader_data)}}
+      true ->
+        {:reply, :ok, start_trader(state)}
     end
   end
 
-  def handle_call(
-        {:rebuy_triggered, new_trader_state},
-        {trader_pid, _},
-        %{traders: traders, symbol: symbol, settings: settings} = state
-      ) do
-    case Enum.find_index(traders, &(&1.pid == trader_pid)) do
-      nil ->
-        Logger.warn("Rebuy triggered by trader that leader is not aware of")
-        {:reply, :ok, state}
+  @impl true
+  def handle_cast({:update_settings, settings}, %State{} = state) do
+    state = %{state | settings: settings}
 
-      index ->
-        traders =
-          case {settings.status, settings.chunks == length(traders)} do
-            {"shutdown", _} ->
-              Logger.info(
-                "The leader is not allowed to start a new trader as in the shutdown process for #{
-                  settings.symbol
-                }"
-              )
-
-              traders
-
-            {_, true} ->
-              Logger.info("All traders already started for #{symbol}")
-
-              traders
-
-            _ ->
-              Logger.info("Starting new trader for #{symbol}")
-
-              new_trader =
-                symbol
-                |> fresh_trader_state(settings)
-                |> start_new_trader
-
-              [new_trader | traders]
-          end
-
-        old_trader_data = Enum.at(traders, index)
-        new_trader_data = %{old_trader_data | state: new_trader_state}
-
-        {:reply, :ok, %{state | traders: List.replace_at(traders, index, new_trader_data)}}
+    if shutting_down?(state) and state.traders == %{} do
+      finish(state)
+    else
+      # Only those that did not buy yet stop. The ones that take their place, if any,
+      # have the new settings.
+      state.traders |> Map.keys() |> Enum.each(&Trader.stop_if_idle/1)
+      {:noreply, state}
     end
   end
 
-  def handle_call({:settings_updated, new_settings}, _, state) do
-    {:reply, :ok, %{state | settings: new_settings}}
+  @impl true
+  def handle_info(:start, %State{traders: traders} = state) when traders == %{}, do: start(state)
+
+  # It started before this retry, because somebody undid a shutdown.
+  def handle_info(:start, %State{} = state), do: {:noreply, state}
+
+  def handle_info({:DOWN, _ref, :process, pid, reason}, %State{} = state) do
+    {trader, traders} = Map.pop!(state.traders, pid)
+    state = %{state | traders: traders}
+
+    cond do
+      reason != :normal ->
+        Logger.error("Trader #{trader.id} crashed. Starting it again with its orders")
+        {:noreply, start_trader(state, Trader.recover(trader))}
+
+      shutting_down?(state) and traders == %{} ->
+        finish(state)
+
+      # The chunks are still all in use when their number in the settings became lower.
+      shutting_down?(state) or all_chunks_in_use?(state) ->
+        {:noreply, state}
+
+      true ->
+        {:noreply, start_trader(state)}
+    end
   end
 
-  def handle_info(
-        {:DOWN, _ref, :process, trader_pid, :normal},
-        %{traders: traders, settings: settings} = state
-      ) do
-    Logger.info("Trader finished - restarting")
+  defp start(%State{symbol: symbol} = state) do
+    with {:ok, settings} <- Settings.fetch(symbol),
+         {:ok, filters} <- exchange().fetch_symbol_filters(symbol) do
+      state = %{state | settings: settings, filters: filters}
 
-    case {
-      Enum.find_index(traders, &(&1.pid == trader_pid)),
-      settings.status
-    } do
-      {nil, "shutdown"} ->
-        Logger.warn("Tried to remove finished trader that leader is not aware of")
-
-        if traders == [] do
-          Naive.stop_trading(state.symnol)
-        end
-
-        {:noreply, state}
-
-      {nil, _} ->
-        Logger.warn("Tried to remove finished trader that leader is not aware of")
-        {:noreply, state}
-
-      {index, "shutdown"} ->
-        Logger.info(
-          "The leader won't start a new trader as trading is shutting down for #{state.symbol}"
+      # After a crash the traders are gone, so there is nothing left to wait for.
+      if shutting_down?(state), do: finish(state), else: {:noreply, start_trader(state)}
+    else
+      {:error, reason} ->
+        Logger.error(
+          "Trading of #{symbol} did not start: #{inspect(reason)}. " <>
+            "Trying again in #{@retry_interval_ms} ms"
         )
 
-        new_traders = List.delete_at(traders, index)
-
-        if new_traders == [] do
-          Logger.info("Shutdown finished for #{state.symbol} - killing the supervision tree")
-          Naive.stop_trading(state.symbol)
-        end
-
-        {:noreply, %{state | traders: new_traders}}
-
-      {index, _} ->
-        trader_data = Enum.at(traders, index)
-        new_trader_data = start_new_trader(%{trader_data.state | buy_order: nil, sell_order: nil})
-        new_traders = List.replace_at(traders, index, new_trader_data)
-        {:noreply, %{state | traders: new_traders}}
-    end
-  end
-
-  def handle_info(
-        {:DOWN, _ref, :process, trader_pid, _reason},
-        %{traders: traders} = state
-      ) do
-    Logger.error("Trader died - trying to restart")
-
-    case Enum.find_index(traders, &(&1.pid == trader_pid)) do
-      nil ->
-        Logger.warn("Tried to restart trader but failed to find its cached state")
+        Process.send_after(self(), :start, @retry_interval_ms)
         {:noreply, state}
-
-      index ->
-        trader_data = Enum.at(traders, index)
-        new_trader_data = start_new_trader(trader_data.state)
-        new_traders = List.replace_at(traders, index, new_trader_data)
-        {:noreply, %{state | traders: new_traders}}
     end
   end
 
-  defp fresh_trader_state(symbol, settings) do
-    budget_by_trader =
-      settings.budget
-      |> D.new()
-      |> D.div(D.new(settings.chunks))
+  defp finish(%State{symbol: symbol} = state) do
+    case Settings.finish_shutdown(symbol) do
+      :ok ->
+        Logger.info("The last trade of #{symbol} finished. Stopping")
+        {:stop, :normal, state}
 
+      {:error, :started_again} ->
+        start(state)
+    end
+  end
+
+  defp start_trader(state), do: start_trader(state, new_trader(state))
+
+  defp start_trader(%State{symbol: symbol, traders: traders} = state, trader) do
+    {:ok, pid} = DynamicSupervisor.start_child(SymbolSupervisor.traders(symbol), {Trader, trader})
+    Process.monitor(pid)
+
+    %{state | traders: Map.put(traders, pid, trader)}
+  end
+
+  defp new_trader(%State{symbol: symbol, settings: settings, filters: filters}) do
     %Trader.State{
-      id: System.system_time(),
+      id: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
       symbol: symbol,
-      budget: budget_by_trader,
+      budget: Decimal.div(settings.budget, settings.chunks),
       buy_down_interval: settings.buy_down_interval,
       profit_interval: settings.profit_interval,
       rebuy_interval: settings.rebuy_interval,
-      rebuy_notified: false,
-      tick_size: settings.tick_size,
-      step_size: settings.step_size
+      tick_size: filters.tick_size,
+      step_size: filters.step_size
     }
   end
 
-  defp start_new_trader(state) do
-    {:ok, pid} =
-      DynamicSupervisor.start_child(
-        :"Naive.DynamicTraderSupervisor-#{state.symbol}",
-        {Naive.Trader, state}
-      )
-
-    ref = Process.monitor(pid)
-
-    %TraderData{pid: pid, ref: ref, state: state}
+  defp put_trader(%State{traders: traders} = state, pid, trader) do
+    %{state | traders: Map.replace!(traders, pid, trader)}
   end
 
-  defp fetch_symbol_settings(symbol) do
-    symbol_filters = fetch_symbol_filters(symbol)
+  defp shutting_down?(%State{settings: settings}), do: settings.status == :shutdown
 
-    settings = Repo.get_by(Settings, symbol: symbol)
-
-    Map.merge(
-      symbol_filters,
-      settings
-    )
+  defp all_chunks_in_use?(%State{traders: traders, settings: settings}) do
+    map_size(traders) >= settings.chunks
   end
 
-  defp fetch_symbol_filters(symbol) do
-    symbol_filters =
-      @binance_client.get_exchange_info()
-      |> elem(1)
-      |> Map.get(:symbols)
-      |> Enum.find(&(&1["symbol"] == symbol))
-      |> Map.get("filters")
-
-    tick_size =
-      symbol_filters
-      |> Enum.find(&(&1["filterType"] == "PRICE_FILTER"))
-      |> Map.get("tickSize")
-
-    step_size =
-      symbol_filters
-      |> Enum.find(&(&1["filterType"] == "LOT_SIZE"))
-      |> Map.get("stepSize")
-
-    %{
-      tick_size: tick_size,
-      step_size: step_size
-    }
+  defp call(symbol, message) do
+    GenServer.call(Core.Registry.name(__MODULE__, symbol), message)
   end
+
+  defp exchange, do: Application.fetch_env!(:naive, :exchange)
 end

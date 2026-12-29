@@ -1,25 +1,29 @@
 defmodule DataWarehouse.SubscriberSettings do
-  alias DataWarehouse.{Repo, Schema}
+  @moduledoc "Reads and changes which topics are stored."
+
+  @behaviour Core.ServiceSettings
 
   import Ecto.Query, only: [from: 2]
 
-  def started_topics do
-    (s in Schema.SubscriberSettings)
-    |> from(where: s.status == "on", select: s.topic)
-    |> Repo.all()
+  alias DataWarehouse.Repo
+  alias DataWarehouse.Schema.SubscriberSettings
+
+  @impl true
+  def started do
+    Repo.all(from(s in SubscriberSettings, where: s.status == :on, select: s.topic))
   end
 
-  def stop(topic), do: update_status(topic, "off")
-  def start(topic), do: update_status(topic, "on")
+  @impl true
+  def start(topic), do: put_status(topic, :on)
 
-  defp update_status(topic, status) when is_binary(topic) and is_binary(status) do
-    Repo.insert(
-      %Schema.SubscriberSettings{
-        topic: topic,
-        status: status
-      },
-      on_conflict: :replace_all,
-      conflict_target: :topic
+  @impl true
+  def stop(topic), do: put_status(topic, :off)
+
+  defp put_status(topic, status) do
+    Repo.insert(%SubscriberSettings{topic: topic, status: status},
+      on_conflict: {:replace, [:status, :updated_at]},
+      conflict_target: :topic,
+      returning: true
     )
   end
 end

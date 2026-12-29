@@ -1,15 +1,13 @@
 defmodule DataWarehouse.Repo.Migrations.CreateSubscriberSettings do
   use Ecto.Migration
 
-  alias DataWarehouse.Schema.SubscriberStatusEnum
-
   def change do
-    SubscriberStatusEnum.create_type()
+    execute("CREATE TYPE subscriber_status AS ENUM ('on', 'off')", "DROP TYPE subscriber_status")
 
     create table(:subscriber_settings, primary_key: false) do
       add(:id, :uuid, primary_key: true)
       add(:topic, :text, null: false)
-      add(:status, SubscriberStatusEnum.type(), default: "off", null: false)
+      add(:status, :subscriber_status, default: "off", null: false)
 
       timestamps()
     end

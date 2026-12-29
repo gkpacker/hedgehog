@@ -1,10 +1,11 @@
 defmodule Naive.Repo.Migrations.CreateSettings do
   use Ecto.Migration
 
-  alias Naive.Schema.TradingStatusEnum
-
   def change do
-    TradingStatusEnum.create_type()
+    execute(
+      "CREATE TYPE trading_status AS ENUM ('on', 'off', 'shutdown')",
+      "DROP TYPE trading_status"
+    )
 
     create table(:settings, primary_key: false) do
       add(:id, :uuid, primary_key: true)
@@ -14,7 +15,7 @@ defmodule Naive.Repo.Migrations.CreateSettings do
       add(:buy_down_interval, :decimal, null: false)
       add(:profit_interval, :decimal, null: false)
       add(:rebuy_interval, :decimal, null: false)
-      add(:status, TradingStatusEnum.type(), default: "off", null: false)
+      add(:status, :trading_status, default: "off", null: false)
 
       timestamps()
     end
