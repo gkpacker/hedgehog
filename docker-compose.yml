@@ -1,11 +1,11 @@
-version: "3.2"
 services:
   db:
-    image: postgres:latest
+    # From version 18 on, the image refuses a volume in this path.
+    image: postgres:17-alpine
     restart: always
     environment:
       POSTGRES_PASSWORD: "postgres"
     ports:
-      - 5432:5432
+      - "${PGPORT:-5432}:5432"
     volumes:
       - ../postgres-data:/var/lib/postgresql/data

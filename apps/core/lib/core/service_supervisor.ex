@@ -1,92 +1,137 @@
 defmodule Core.ServiceSupervisor do
+  @moduledoc """
+  Runs one worker per key, where a key is a symbol or a topic. The settings remember
+  which keys are on, so their workers start again with the application.
+
+      defmodule Streamer.DynamicStreamerSupervisor do
+        use Core.ServiceSupervisor, worker: Streamer.Binance, settings: Streamer.Settings
+      end
+
+  The worker gets the key as its argument and must start with the name
+  `Core.Registry.name(worker, key)`. The settings are a `Core.ServiceSettings`.
+  """
+
+  use Supervisor
+
   require Logger
 
+  @type key :: Core.ServiceSettings.key()
+  @type service :: %{supervisor: module, worker: module, settings: module}
+
+  @doc """
+  Called when `start_worker/1` finds the worker already running, so that it can use
+  settings that changed since it started. Does nothing by default.
+  """
+  @callback settings_updated(settings :: struct) :: :ok
+
   defmacro __using__(opts) do
-    {:ok, settings_repo} = Keyword.fetch(opts, :settings_repo)
-    {:ok, module} = Keyword.fetch(opts, :module)
-    {:ok, worker_module} = Keyword.fetch(opts, :worker_module)
+    quote do
+      @behaviour Core.ServiceSupervisor
 
-    quote location: :keep do
-      use DynamicSupervisor
+      @service %{
+        supervisor: __MODULE__,
+        worker: unquote(Keyword.fetch!(opts, :worker)),
+        settings: unquote(Keyword.fetch!(opts, :settings))
+      }
 
-      def autostart_workers do
-        Core.ServiceSupervisor.autostart_workers(
-          unquote(settings_repo),
-          unquote(module),
-          unquote(worker_module)
-        )
+      def child_spec(_opts) do
+        %{
+          id: __MODULE__,
+          type: :supervisor,
+          start: {Core.ServiceSupervisor, :start_link, [@service]}
+        }
       end
 
-      def start_worker(symbol) do
-        Core.ServiceSupervisor.start_worker(
-          symbol,
-          unquote(settings_repo),
-          unquote(module),
-          unquote(worker_module)
-        )
-      end
+      def start_worker(key), do: Core.ServiceSupervisor.start_worker(@service, key)
+      def stop_worker(key), do: Core.ServiceSupervisor.stop_worker(@service, key)
 
-      def stop_worker(symbol) do
-        Core.ServiceSupervisor.stop_worker(
-          symbol,
-          unquote(settings_repo),
-          unquote(module),
-          unquote(worker_module)
-        )
-      end
+      @impl Core.ServiceSupervisor
+      def settings_updated(_settings), do: :ok
 
-      def get_pid(symbol) do
-        Core.ServiceSupervisor.get_pid(unquote(worker_module), symbol)
+      defoverridable settings_updated: 1
+    end
+  end
+
+  @spec start_link(service) :: Supervisor.on_start()
+  def start_link(service) do
+    Supervisor.start_link(__MODULE__, service, name: service.supervisor)
+  end
+
+  @impl true
+  def init(service) do
+    children = [
+      {DynamicSupervisor, name: workers(service)},
+      # A step and not a process. It runs again when the supervisor above restarts,
+      # because its workers are gone then.
+      %{id: :autostart, start: {__MODULE__, :autostart, [service]}}
+    ]
+
+    Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  @doc false
+  def autostart(%{worker: worker, settings: settings} = service) do
+    for key <- settings.started(), {:error, reason} <- [start_child(service, key)] do
+      Logger.error("#{inspect(worker)} did not start for #{key}: #{inspect(reason)}")
+    end
+
+    :ignore
+  end
+
+  @doc "Turns the key on and starts its worker, or updates the worker already running."
+  @spec start_worker(service, key) :: {:ok, pid} | {:error, term}
+  def start_worker(%{worker: worker, settings: settings} = service, key) do
+    with {:ok, current_settings} <- settings.start(key) do
+      case Core.Registry.whereis(worker, key) do
+        nil ->
+          start_new_worker(service, key)
+
+        pid ->
+          Logger.warning("#{inspect(worker)} was already running for #{key}")
+          :ok = service.supervisor.settings_updated(current_settings)
+          {:ok, pid}
       end
     end
   end
 
-  defdelegate start_link(module, args, opts), to: DynamicSupervisor
-  defdelegate init(opts), to: DynamicSupervisor
+  @doc "Turns the key off and stops its worker."
+  @spec stop_worker(service, key) :: {:ok, struct} | {:error, :not_found}
+  def stop_worker(%{worker: worker, settings: settings} = service, key) do
+    with {:ok, current_settings} <- settings.stop(key) do
+      case Core.Registry.whereis(worker, key) do
+        nil ->
+          Logger.warning("#{inspect(worker)} was not running for #{key}")
 
-  def autostart_workers(settings_repo, module, worker_module) do
-    started_symbols = settings_repo.started_symbols()
+        pid ->
+          Logger.info("Stopping #{inspect(worker)} for #{key}")
+          DynamicSupervisor.terminate_child(workers(service), pid)
+      end
 
-    Enum.map(started_symbols, &start_worker(&1, settings_repo, module, worker_module))
+      {:ok, current_settings}
+    end
   end
 
-  def start_worker(symbol, settings_repo, module, worker_module) when is_binary(symbol) do
-    symbol = String.upcase(symbol)
-
-    case get_pid(worker_module, symbol) do
-      nil ->
-        Logger.info("Starting #{worker_module} on #{symbol}")
-        {:ok, _settings} = settings_repo.start(symbol)
-        {:ok, _pid} = DynamicSupervisor.start_child(module, {worker_module, symbol})
-
-      pid ->
-        Logger.warn("#{worker_module} worker for #{symbol} already started")
-        {:ok, settings} = settings_repo.start(symbol)
-        module.notifier().notify(:settings_updated, settings)
+  defp start_new_worker(service, key) do
+    case start_child(service, key) do
+      {:ok, pid} ->
         {:ok, pid}
+
+      {:error, reason} ->
+        # Otherwise it would start by itself with the application.
+        service.settings.stop(key)
+        {:error, reason}
     end
   end
 
-  def stop_worker(symbol, settings_repo, module, worker_module) when is_binary(symbol) do
-    symbol = String.upcase(symbol)
+  defp start_child(%{worker: worker} = service, key) do
+    Logger.info("Starting #{inspect(worker)} for #{key}")
 
-    case get_pid(worker_module, symbol) do
-      nil ->
-        Logger.warn("#{worker_module} worker for #{symbol} already stopped")
-        {:ok, _settings} = settings_repo.stop(symbol)
-
-      pid ->
-        Logger.info("Stopping #{worker_module} worker for #{symbol}")
-
-        :ok = DynamicSupervisor.terminate_child(module, pid)
-
-        {:ok, _settings} = settings_repo.stop(symbol)
+    case DynamicSupervisor.start_child(workers(service), {worker, key}) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, {:already_started, pid}} -> {:ok, pid}
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  def get_pid(worker_module, symbol) do
-    symbol = String.upcase(symbol)
-
-    Process.whereis(:"#{worker_module}-#{symbol}")
-  end
+  defp workers(%{supervisor: supervisor}), do: Module.concat(supervisor, Workers)
 end

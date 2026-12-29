@@ -1,40 +1,33 @@
 defmodule Naive.DynamicSymbolSupervisor do
-  use Core.ServiceSupervisor,
-    settings_repo: Naive.Settings,
-    module: __MODULE__,
-    worker_module: Naive.SymbolSupervisor
+  @moduledoc "Runs one `Naive.SymbolSupervisor` for each symbol that is on."
 
-  require Logger
+  use Core.ServiceSupervisor, worker: Naive.SymbolSupervisor, settings: Naive.Settings
 
-  alias Naive.Settings
+  alias Naive.{Leader, Settings, SymbolSupervisor}
 
-  def start_link(init_arg) do
-    Core.ServiceSupervisor.start_link(
-      __MODULE__,
-      init_arg,
-      name: __MODULE__
-    )
+  @impl Core.ServiceSupervisor
+  def settings_updated(settings), do: Leader.update_settings(settings)
+
+  @doc "Changes the settings, also for the next purchases of a symbol that is trading."
+  def update_settings(symbol, changes) do
+    with {:ok, settings} <- Settings.update(symbol, changes) do
+      # Nobody gets it when the symbol is not trading.
+      :ok = Leader.update_settings(settings)
+      {:ok, settings}
+    end
   end
 
-  def init(_init_arg) do
-    Core.ServiceSupervisor.init(strategy: :one_for_one)
-  end
-
-  def notifier, do: Naive.Leader
-
-  def shutdown_worker(symbol) when is_binary(symbol) do
-    symbol = String.upcase(symbol)
-
-    case get_pid(symbol) do
+  @doc "Lets the current trades finish. The leader turns the symbol off after them."
+  def shutdown_worker(symbol) do
+    case Core.Registry.whereis(SymbolSupervisor, symbol) do
       nil ->
-        Logger.warn("#{Naive.SymbolSupervisor} worker for #{symbol} already stopped")
-        {:ok, _settings} = Settings.stop(symbol)
+        stop_worker(symbol)
 
       _pid ->
-        Logger.warn("Initializing shutdown of #{Naive.SymbolSupervisor} worker for #{symbol}")
-        {:ok, settings} = Settings.shutdown(symbol)
-        notifier().notify(:settings_updated, settings)
-        {:ok, settings}
+        with {:ok, settings} <- Settings.shutdown(symbol) do
+          :ok = Leader.update_settings(settings)
+          {:ok, settings}
+        end
     end
   end
 end

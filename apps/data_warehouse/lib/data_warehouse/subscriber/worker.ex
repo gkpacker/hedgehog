@@ -1,72 +1,41 @@
 defmodule DataWarehouse.Subscriber.Worker do
+  @moduledoc "Stores each message of a topic."
+
   use GenServer
+
+  alias Core.Exchange.Order
+  alias Core.{PubSub, TradeEvent}
+  alias DataWarehouse.{Orders, TradeEvents}
 
   require Logger
 
   def start_link(topic) do
-    GenServer.start_link(
-      __MODULE__,
-      topic,
-      name: via_tuple(topic)
-    )
+    GenServer.start_link(__MODULE__, topic, name: Core.Registry.name(__MODULE__, topic))
   end
 
-  defp via_tuple(topic) do
-    {:via, Registry, {:subscriber_workers, topic}}
-  end
-
+  @impl true
   def init(topic) do
-    Logger.info("DataWarehouse worker is subscribing to #{topic}")
-
-    Phoenix.PubSub.subscribe(
-      Streamer.PubSub,
-      topic
-    )
+    PubSub.subscribe(topic)
 
     {:ok, topic}
   end
 
-  def handle_info(
-        %Streamer.Binance.TradeEvent{} = trade_event,
-        topic
-      ) do
-    opts =
-      trade_event
-      |> Map.to_list()
-      |> Keyword.delete(:__struct__)
-
-    DataWarehouse.Schema.TradeEvent
-    |> struct!(opts)
-    |> DataWarehouse.Repo.insert!()
+  @impl true
+  def handle_info(message, topic) do
+    store(message, topic)
 
     {:noreply, topic}
   end
 
-  def handle_info(%Binance.Order{} = order, topic) do
-    converted_order = %DataWarehouse.Schema.Order{
-      symbol: order.symbol,
-      order_id: order.order_id,
-      client_order_id: order.client_order_id,
-      price: order.price,
-      original_quantity: order.orig_qty,
-      executed_quantity: order.executed_qty,
-      cummulative_quote_quantity: "0.00000000",
-      status: order.status,
-      time_in_force: order.time_in_force,
-      type: order.type,
-      side: order.side,
-      stop_price: "0.00000000",
-      iceberg_quantity: "0.00000000",
-      time: order.time,
-      update_time: order.update_time
-    }
-
-    DataWarehouse.Repo.insert(
-      converted_order,
-      on_conflict: :replace_all,
-      conflict_target: :order_id
-    )
-
-    {:noreply, topic}
+  # What the database refuses, or misses while it is down, is lost. The worker must go
+  # on, because a few crashes in a row would stop the storage of all the topics.
+  defp store(message, topic) do
+    {:ok, _row} = insert(message)
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.error("Lost a message of #{topic}: #{Exception.message(error)}")
   end
+
+  defp insert(%TradeEvent{} = event), do: TradeEvents.store(event)
+  defp insert(%Order{} = order), do: Orders.store(order)
 end

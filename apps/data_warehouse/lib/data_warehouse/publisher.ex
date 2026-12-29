@@ -1,86 +1,56 @@
 defmodule DataWarehouse.Publisher do
+  @moduledoc """
+  Replays the stored trades as if they happened now, to test a strategy with the prices
+  of the past. The dates are in UTC and `to` is not included. `interval` is the pause
+  between two trades, in milliseconds.
+
+      DataWarehouse.Publisher.start_link(%{
+        type: :trade_events,
+        symbol: "BTCUSDT",
+        from: "2026-12-01",
+        to: "2026-12-02",
+        interval: 5
+      })
+
+  Stop storing the `"trade_events"` of the symbol first, or they are stored again.
+  """
+
   use Task
 
-  import Ecto.Query, only: [from: 2]
+  alias Core.PubSub
+  alias DataWarehouse.{Repo, TradeEvents}
 
   require Logger
 
-  alias DataWarehouse.Repo
+  @progress_step 10_000
 
-  def start_link(%{} = options) do
-    Task.start_link(
-      __MODULE__,
-      :run,
-      [options]
-    )
-  end
+  def start_link(%{} = options), do: Task.start_link(__MODULE__, :run, [options])
 
-  def run(%{
-        type: :trade_events,
-        symbol: symbol,
-        from: from,
-        to: to,
-        interval: interval
-      }) do
-    from_ts = convert_to_ms("#{from}T00:00:00.000Z")
-    to_ts = convert_to_ms("#{to}T00:00:00.000Z")
+  def run(%{type: :trade_events, symbol: symbol, from: from, to: to, interval: interval}) do
+    symbol = String.upcase(symbol)
+    from = Date.from_iso8601!(from)
+    to = Date.from_iso8601!(to)
 
-    Logger.info("DataWarehouse.Publisher is broadcasting to #{symbol}")
+    Logger.info("Replaying the trades of #{symbol} from #{from} to #{to}")
 
-    Repo.transaction(
-      fn ->
-        (te in DataWarehouse.Schema.TradeEvent)
-        |> from(
-          where:
-            te.symbol == ^symbol and
-              te.trade_time >= ^from_ts and
-              te.trade_time < ^to_ts,
-          order_by: te.trade_time
-        )
-        |> Repo.stream()
-        |> Enum.with_index()
-        |> Enum.map(&handle_event_publishing(&1, interval))
-      end,
-      timeout: :infinity
-    )
-
-    Logger.info("Publisher finished streaming trade events")
-  end
-
-  defp handle_event_publishing({row, index}, interval) do
-    :timer.sleep(interval)
-
-    if rem(index, 10_000) == 0, do: Logger.info("Publisher broadcasted #{index} events")
-
-    publish_trade_event(row)
-  end
-
-  defp publish_trade_event(%DataWarehouse.Schema.TradeEvent{} = trade_event) do
-    new_trade_event =
-      struct(
-        Streamer.Binance.TradeEvent,
-        Map.to_list(trade_event)
+    {:ok, count} =
+      Repo.transact(
+        fn -> {:ok, symbol |> TradeEvents.stream(from, to) |> publish(interval)} end,
+        timeout: :infinity
       )
 
-    symbol = String.upcase(trade_event.symbol)
-
-    Logger.debug(
-      "Trade event published " <>
-        "#{trade_event.symbol}@#{trade_event.price}"
-    )
-
-    Phoenix.PubSub.broadcast(
-      Streamer.PubSub,
-      "trade_events:#{symbol}",
-      new_trade_event
-    )
+    Logger.info("Replayed #{count} trades of #{symbol}")
   end
 
-  defp convert_to_ms(iso8601_date_string) do
-    iso8601_date_string
-    |> NaiveDateTime.from_iso8601!()
-    |> DateTime.from_naive!("Etc/UTC")
-    |> DateTime.to_unix()
-    |> Kernel.*(1000)
+  defp publish(events, interval) do
+    Enum.reduce(events, 0, fn event, count ->
+      Process.sleep(interval)
+      PubSub.broadcast(event)
+
+      count = count + 1
+      if rem(count, @progress_step) == 0, do: Logger.info("Replayed #{count} trades so far")
+
+      count
+    end)
   end
 end

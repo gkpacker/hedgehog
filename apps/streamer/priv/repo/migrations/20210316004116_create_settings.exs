@@ -1,15 +1,13 @@
 defmodule Streamer.Repo.Migrations.CreateSettings do
   use Ecto.Migration
 
-  alias Streamer.Schema.StreamingStatusEnum
-
   def change do
-    StreamingStatusEnum.create_type()
+    execute("CREATE TYPE streaming_status AS ENUM ('on', 'off')", "DROP TYPE streaming_status")
 
     create table(:settings, primary_key: false) do
       add(:id, :uuid, primary_key: true)
       add(:symbol, :text, null: false)
-      add(:status, StreamingStatusEnum.type(), default: "off", null: false)
+      add(:status, :streaming_status, default: "off", null: false)
 
       timestamps()
     end

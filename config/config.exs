@@ -1,56 +1,45 @@
-# This file is responsible for configuring your umbrella
-# and **all applications** and their dependencies with the
-# help of the Config module.
-#
-# Note that all applications in your umbrella share the
-# same configuration and dependencies, which is why they
-# all use the same configuration file. If you want different
-# configurations or dependencies per app, it is best to
-# move said applications out of the umbrella.
+# This file configures all the applications of the umbrella and their dependencies.
 import Config
 
-config :streamer,
-  ecto_repos: [Streamer.Repo]
+config :logger, level: :info
 
-config :streamer, Streamer.Repo,
-  database: "streamer",
+postgres = [
   username: "postgres",
   password: "postgres",
-  hostname: "localhost"
+  hostname: System.get_env("PGHOST", "localhost"),
+  port: String.to_integer(System.get_env("PGPORT", "5432"))
+]
 
-config :naive, Naive.Repo,
-  database: "naive",
-  username: "postgres",
-  password: "postgres",
-  hostname: "localhost"
+config :streamer, Streamer.Repo, [database: "streamer"] ++ postgres
+config :naive, Naive.Repo, [database: "naive"] ++ postgres
+config :data_warehouse, DataWarehouse.Repo, [database: "data_warehouse"] ++ postgres
 
-config :data_warehouse,
-  ecto_repos: [DataWarehouse.Repo]
+config :streamer, ecto_repos: [Streamer.Repo]
+config :naive, ecto_repos: [Naive.Repo]
+config :data_warehouse, ecto_repos: [DataWarehouse.Repo]
 
-config :data_warehouse, DataWarehouse.Repo,
-  database: "data_warehouse",
-  username: "postgres",
-  password: "postgres",
-  hostname: "localhost"
+# The prices and the orders must be from the same exchange. These addresses only have the
+# public prices of Binance, which are enough for the simulated orders. Real orders need
+# https://api.binance.com, or wss://stream.binance.us:9443/ws and https://api.binance.us for
+# an account of Binance US. The API keys are in runtime.exs.
+config :streamer, stream_endpoint: "wss://data-stream.binance.vision/ws"
+config :binance, end_point: "https://data-api.binance.vision"
 
-config :logger,
-  level: :info
+# The prices of the past, for mix naive.backtest.
+config :core, candles_endpoint: "https://data.binance.vision"
 
 config :naive,
-  binance_client: BinanceMock,
-  ecto_repos: [Naive.Repo],
+  # BinanceMock simulates the orders. Core.Exchange.Binance places real ones.
+  exchange: BinanceMock,
   trading: %{
     defaults: %{
       chunks: 2,
-      budget: 20_000.0, # 200 dolares
+      # In the currency of the prices: 200 dollars in BTCUSDT and 200 reais in BTCBRL.
+      budget: 200,
       buy_down_interval: 0.0005,
-      profit_interval:  0.0012,
+      profit_interval: 0.0012,
       rebuy_interval: 0.005
     }
   }
 
-
-config :binance,
-  api_key: "",
-  secret_key: "",
-  end_point: "https://api.binance.us"
+if config_env() == :test, do: import_config("test.exs")

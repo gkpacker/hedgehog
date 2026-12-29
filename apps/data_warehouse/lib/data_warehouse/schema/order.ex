@@ -1,21 +1,26 @@
 defmodule DataWarehouse.Schema.Order do
+  @moduledoc "The last known state of an order of the bot."
+
   use Ecto.Schema
 
-  @primary_key {:order_id, :integer, autogenerate: false}
+  alias DataWarehouse.Schema.DecimalText
+
+  @type t :: %__MODULE__{}
+
+  @primary_key false
 
   schema "orders" do
+    field(:symbol, :string, primary_key: true)
+    field(:order_id, :integer, primary_key: true)
     field(:client_order_id, :string)
-    field(:symbol, :string)
-    field(:price, :string)
-    field(:original_quantity, :string)
-    field(:executed_quantity, :string)
-    field(:cummulative_quote_quantity, :string)
+    field(:price, DecimalText)
+    field(:original_quantity, DecimalText)
+    field(:executed_quantity, DecimalText)
+    field(:cummulative_quote_quantity, DecimalText)
     field(:status, :string)
     field(:time_in_force, :string)
     field(:type, :string)
     field(:side, :string)
-    field(:stop_price, :string)
-    field(:iceberg_quantity, :string)
     field(:time, :integer)
     field(:update_time, :integer)
 

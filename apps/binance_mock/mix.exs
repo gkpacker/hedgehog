@@ -9,7 +9,7 @@ defmodule BinanceMock.MixProject do
       config_path: "../../config/config.exs",
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
-      elixir: "~> 1.11",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
@@ -26,10 +26,7 @@ defmodule BinanceMock.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:binance, "~> 0.7.1"},
-      {:decimal, "~> 1.0"},
-      {:phoenix_pubsub, "~> 2.0"},
-      {:streamer, in_umbrella: true}
+      {:core, in_umbrella: true}
     ]
   end
 end

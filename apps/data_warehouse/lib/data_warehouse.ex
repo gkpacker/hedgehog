@@ -1,48 +1,52 @@
 defmodule DataWarehouse do
-  import Ecto.Query
+  @moduledoc """
+  Stores the trades of the market and the orders of the bot. The topics that are on
+  start again with the application.
 
+  `DataWarehouse.Publisher` replays the stored trades.
+  """
+
+  alias DataWarehouse.{Orders, TradeEvents}
+  alias DataWarehouse.Schema.SubscriberSettings
   alias DataWarehouse.Subscriber.DynamicSupervisor
 
+  @streams ["trade_events", "orders"]
+
+  @doc """
+  Starts to store a stream of the symbol: `"trade_events"` or `"orders"`.
+
+      DataWarehouse.start_storing("trade_events", "BTCUSDT")
+  """
+  @spec start_storing(String.t(), String.t()) :: {:ok, pid} | {:error, term}
   def start_storing(stream, symbol) do
-    stream
-    |> build_topic(symbol)
-    |> DynamicSupervisor.start_worker()
+    with {:ok, topic} <- topic(stream, symbol), do: DynamicSupervisor.start_worker(topic)
   end
 
+  @spec stop_storing(String.t(), String.t()) ::
+          {:ok, SubscriberSettings.t()} | {:error, :unknown_stream}
   def stop_storing(stream, symbol) do
-    stream
-    |> build_topic(symbol)
-    |> DynamicSupervisor.stop_worker()
+    with {:ok, topic} <- topic(stream, symbol), do: DynamicSupervisor.stop_worker(topic)
   end
 
-  defp build_topic(stream, symbol) do
-    "#{String.downcase(stream)}:#{String.upcase(symbol)}"
-  end
-
-  # TODO: move to a calculation dedicated module
+  @doc """
+  The profit of the purchases that were filled in the last minutes. It needs both streams of
+  the symbol: the orders, and the trades of the market for the last price.
+  """
+  @spec estimate_profits_since_minutes_ago(String.t(), non_neg_integer) :: Orders.profit()
   def estimate_profits_since_minutes_ago(symbol, minutes_ago) do
-    seconds_ago = -minutes_ago * 60
-    from_date = NaiveDateTime.add(NaiveDateTime.utc_now(), seconds_ago)
     symbol = String.upcase(symbol)
+    since = NaiveDateTime.add(NaiveDateTime.utc_now(), -minutes_ago, :minute)
 
-    orders =
-      (o in DataWarehouse.Schema.Order)
-      |> from(where: o.inserted_at >= ^from_date and o.symbol == ^symbol)
-      |> DataWarehouse.Repo.all()
-
-    total_sold = sum_orders(orders, "SELL")
-    total_bought = sum_orders(orders, "BUY")
-
-    total_sold - total_bought
+    Orders.estimate_profit(symbol, since, TradeEvents.last_price(symbol))
   end
 
-  defp sum_orders(orders, type) do
-    orders
-    |> Enum.filter(&(&1.side == type))
-    |> Enum.reduce(0.0, &sum_total/2)
-  end
+  defp topic(stream, symbol) do
+    stream = String.downcase(stream)
 
-  defp sum_total(%{original_quantity: quantity, price: price}, total) do
-    total + String.to_float(quantity) * String.to_float(price)
+    if stream in @streams do
+      {:ok, "#{stream}:#{String.upcase(symbol)}"}
+    else
+      {:error, :unknown_stream}
+    end
   end
 end

@@ -1,28 +1,4 @@
-require Logger
+# Adds a row, turned off, for each symbol that the exchange has and the table does not.
+{:ok, symbols} = Core.Exchange.Binance.fetch_symbols()
 
-alias Decimal
-alias Streamer.Repo
-alias Streamer.Schema.Settings
-
-Logger.info("Fetching exchange info from Binance to create streaming settings")
-
-{:ok, %{symbols: symbols}} = Binance.get_exchange_info()
-
-timestamp = NaiveDateTime.utc_now()
-  |> NaiveDateTime.truncate(:second)
-
-base_settings = %{
-  symbol: "",
-  status: "off",
-  inserted_at: timestamp,
-  updated_at: timestamp
-}
-
-Logger.info("Inserting default settings for symbols")
-
-maps = symbols
-  |> Enum.map(&(%{base_settings | symbol: &1["symbol"]}))
-
-{count, nil} = Repo.insert_all(Settings, maps)
-
-Logger.info("Inserted settings for #{count} symbols")
+IO.puts("Added streaming settings for #{Streamer.Settings.add_missing(symbols)} symbols")
